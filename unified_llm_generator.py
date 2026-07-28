@@ -71,12 +71,12 @@ class UnifiedLLMNode:
                 "thinking": ("BOOLEAN", {"default": True}),
                 "use_chat_template_raw": ("BOOLEAN", {"default": True}),
                 
-                # File Saving Output
+                # File Saving Output (Saves to user-specified folder)
                 "save_to_file": ("BOOLEAN", {"default": False}),
                 "user_specified_save_folder": ("STRING", {"default": "C:/LLM_Outputs/"}), 
             },
             "optional": {
-                "clip": ("STRING", {"forceInput": True}),
+                # These expect STRING inputs (text/paths/base64 strings), not raw multidimensional tensors
                 "image": ("STRING", {"forceInput": True}),
                 "video": ("STRING", {"forceInput": True}),
                 "audio": ("STRING", {"forceInput": True}),
@@ -115,17 +115,18 @@ class UnifiedLLMNode:
                               max_length, temperature, top_k, top_p, min_p, repetition_penalty, seed, 
                               gpu_layers_gguf, thinking, use_chat_template_raw, 
                               save_to_file, user_specified_save_folder,
-                              clip=None, image=None, video=None, audio=None):
+                              image=None, video=None, audio=None):
         
-        # 1. Compile Context
+        # 1. Compile Multimodal Text Context
         context_parts = []
-        if clip: context_parts.append(f"[CLIP]: {clip}")
-        if image: context_parts.append(f"[Image]: {image}")
-        if video: context_parts.append(f"[Video]: {video}")
-        if audio: context_parts.append(f"[Audio]: {audio}")
+        if image: context_parts.append(f"[Image Data]: {image}")
+        if video: context_parts.append(f"[Video Data]: {video}")
+        if audio: context_parts.append(f"[Audio Data]: {audio}")
+        
         if context_parts:
             prompt = "\n".join(context_parts) + "\n\n" + prompt
 
+        # 2. Apply Thinking Tags & Templates
         if thinking:
             custom_instruction_template += "\nThink step-by-step. Put your reasoning inside <think> and </think> tags."
 
@@ -133,10 +134,8 @@ class UnifiedLLMNode:
         generated_text = ""
 
         # ==========================================
-        # EXECUTION BLOCK (Strictly Sequential)
+        # EXECUTION BLOCK (Strictly Sequential with tqdm)
         # ==========================================
-        
-        # Visual terminal progress wrapper
         for _ in tqdm(range(1), desc=f"🚀 Processing {backend.upper()} generation", bar_format='{l_bar}{bar}| {n_fmt}/{total_fmt}'):
             
             if backend == "raw_transformers":
@@ -218,7 +217,7 @@ class UnifiedLLMNode:
                 generated_text = response["choices"][0]["text"].strip()
 
         # ==========================================
-        # FILE SAVING LOGIC
+        # FILE SAVING LOGIC (User-specified folder)
         # ==========================================
         if save_to_file and user_specified_save_folder.strip():
             try:
