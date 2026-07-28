@@ -75,11 +75,10 @@ class UnifiedLLMNode:
                 "save_to_file": ("BOOLEAN", {"default": False}),
                 "user_specified_save_folder": ("STRING", {"default": "C:/LLM_Outputs/"}), 
             },
-            "optional": {
-                # These expect STRING inputs (text/paths/base64 strings), not raw multidimensional tensors
-                "image": ("STRING", {"forceInput": True}),
-                "video": ("STRING", {"forceInput": True}),
-                "audio": ("STRING", {"forceInput": True}),
+                "optional": {
+                "image": ("IMAGE",),
+                "video": ("VIDEO",),
+                "audio": ("AUDIO",)
             }
         }
 
