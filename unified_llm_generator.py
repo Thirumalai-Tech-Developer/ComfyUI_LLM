@@ -118,9 +118,9 @@ class UnifiedLLMNode:
         
         # 1. Compile Multimodal Text Context
         context_parts = []
-        if image: context_parts.append(f"[Image Data]: {image}")
-        if video: context_parts.append(f"[Video Data]: {video}")
-        if audio: context_parts.append(f"[Audio Data]: {audio}")
+        if image is not None: context_parts.append(f"[Image Data]: {image}")
+        if video is not None: context_parts.append(f"[Video Data]: {video}")
+        if audio is not None: context_parts.append(f"[Audio Data]: {audio}")
         
         if context_parts:
             prompt = "\n".join(context_parts) + "\n\n" + prompt
