@@ -3,6 +3,7 @@ import re
 import gc
 import time
 import json
+import shutil
 import traceback
 import torch
 import folder_paths
@@ -36,7 +37,13 @@ import threading
 import subprocess
 import socket
 import requests
-import tempfile
+
+# ComfyUI websocket streaming
+try:
+    from server import PromptServer
+    WEBSOCKET_AVAILABLE = True
+except ImportError:
+    WEBSOCKET_AVAILABLE = False
 
 
 def _gpu_count():
@@ -47,7 +54,6 @@ def _gpu_count():
 
 
 def _llama_cpp_has_cuda():
-    """Best-effort check that llama-cpp-python was built with GPU offload support."""
     if not LLAMA_CPP_AVAILABLE:
         return False
     try:
@@ -66,6 +72,20 @@ def _find_free_port(start=18500, end=18600):
             if s.connect_ex(("127.0.0.1", port)) != 0:
                 return port
     raise RuntimeError("No free port found for llama-server")
+
+
+def _send_stream_chunk(node_id, chunk, backend):
+    """Broadcast live token to ComfyUI frontend via websocket."""
+    if not WEBSOCKET_AVAILABLE or not node_id:
+        return
+    try:
+        PromptServer.instance.send_sync("llm_stream_token", {
+            "node": node_id,
+            "backend": backend,
+            "chunk": chunk,
+        })
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -99,33 +119,29 @@ def _scan_gguf_files():
 # 2. Global caches
 # ---------------------------------------------------------------------------
 _CACHE = {
-    "raw_path": None,
-    "raw_model": None,
-    "raw_tokenizer": None,
-    "raw_gpu_signature": None,
-    "gguf_path": None,
-    "gguf_model": None,
-    "gguf_ctx": None,
-    "gguf_ngl": None,
-    "gguf_gpu_signature": None,
-    # llama-server subprocess cache
-    "server_process": None,
-    "server_port": None,
-    "server_model": None,
-    "server_gpu_sig": None,
+    "raw_path": None, "raw_model": None, "raw_tokenizer": None, "raw_gpu_signature": None,
+    "gguf_path": None, "gguf_model": None, "gguf_ctx": None, "gguf_ngl": None, "gguf_gpu_signature": None,
+    "server_process": None, "server_port": None, "server_model": None, "server_gpu_sig": None,
 }
 
 _LOCK = threading.Lock()
 
-THINK_TAG_RE = re.compile(r" <think.*?</think\s*>", re.DOTALL | re.IGNORECASE)
+# Flexible think-tag regex: supports <think>...</think>, \think...\end,  \think... \end
+THINK_TAG_RE = re.compile(
+    r"(?:<think.*?>|\\think|\s\\think).*?(?:</think\s*>|\\end|\s\\end)",
+    re.DOTALL | re.IGNORECASE
+)
+# Video script extraction
+VIDEO_TAG_RE = re.compile(
+    r"<video.*?>(.*?)</video\s*>",
+    re.DOTALL | re.IGNORECASE
+)
 
 
 # ---------------------------------------------------------------------------
-# 3. llama-server subprocess manager (for GGUF + MTP)
+# 3. llama-server subprocess manager
 # ---------------------------------------------------------------------------
 class _LlamaServerManager:
-    """Manages a persistent llama-server subprocess for GGUF+MTP."""
-    
     @classmethod
     def stop(cls):
         proc = _CACHE.get("server_process")
@@ -144,7 +160,7 @@ class _LlamaServerManager:
             _CACHE["server_port"] = None
             _CACHE["server_model"] = None
             _CACHE["server_gpu_sig"] = None
-    
+
     @classmethod
     def start(cls, model_path, llama_server_path, extra_args):
         gpu_sig = "|".join(extra_args)
@@ -154,29 +170,23 @@ class _LlamaServerManager:
             and _CACHE.get("server_gpu_sig") == gpu_sig
         ):
             return _CACHE["server_port"]
-        
+
         cls.stop()
-        
         port = _find_free_port()
         cmd = [llama_server_path, "-m", model_path, "--host", "127.0.0.1", "--port", str(port)] + extra_args
-        
+
         print(f"[LLM] Starting llama-server on port {port}...")
         print(f"[LLM] Command: {' '.join(cmd)}")
-        
+
         proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace",
         )
         _CACHE["server_process"] = proc
         _CACHE["server_port"] = port
         _CACHE["server_model"] = model_path
         _CACHE["server_gpu_sig"] = gpu_sig
-        
-        # Wait for health endpoint
+
         for attempt in range(120):
             try:
                 r = requests.get(f"http://127.0.0.1:{port}/health", timeout=2)
@@ -184,7 +194,6 @@ class _LlamaServerManager:
                     print(f"[LLM] llama-server ready on port {port}")
                     return port
             except Exception:
-                # Check if process died
                 if proc.poll() is not None:
                     stdout, stderr = proc.communicate()
                     raise RuntimeError(
@@ -192,12 +201,12 @@ class _LlamaServerManager:
                         f"STDERR: {stderr[-4000:]}\nSTDOUT: {stdout[-2000:]}"
                     )
             time.sleep(1)
-        
+
         proc.terminate()
         raise RuntimeError("llama-server did not become ready within 120s")
-    
+
     @classmethod
-    def generate(cls, port, prompt, gen_kwargs):
+    def generate(cls, port, prompt, gen_kwargs, node_id=None):
         payload = {
             "prompt": prompt,
             "n_predict": gen_kwargs.get("max_tokens", 256),
@@ -207,17 +216,35 @@ class _LlamaServerManager:
             "min_p": gen_kwargs.get("min_p", 0.05),
             "repeat_penalty": gen_kwargs.get("repeat_penalty", 1.0),
             "seed": gen_kwargs.get("seed", -1) if gen_kwargs.get("seed", -1) != -1 else None,
-            "stream": False,
+            "stream": True,
             "stop": ["User:", "System:"],
         }
         r = requests.post(
             f"http://127.0.0.1:{port}/completion",
             json=payload,
+            stream=True,
             timeout=600,
         )
         r.raise_for_status()
-        data = r.json()
-        return data.get("content", "").strip()
+
+        generated_text = ""
+        for line in r.iter_lines():
+            if not line:
+                continue
+            line = line.decode("utf-8", errors="replace")
+            if line.startswith("data: "):
+                data_str = line[6:]
+                if data_str == "[DONE]":
+                    break
+                try:
+                    data = json.loads(data_str)
+                    piece = data.get("content", "")
+                    generated_text += piece
+                    if node_id:
+                        _send_stream_chunk(node_id, piece, "gguf_mtp")
+                except json.JSONDecodeError:
+                    continue
+        return generated_text.strip()
 
 
 # ---------------------------------------------------------------------------
@@ -225,15 +252,14 @@ class _LlamaServerManager:
 # ---------------------------------------------------------------------------
 class UnifiedLLMNode:
     """
-    Unified LLM node supporting three backends:
-      - raw_transformers : HF causal-LM with multi-GPU via accelerate
-      - gguf              : llama-cpp-python (basic, no MTP)
-      - gguf_mtp          : llama-server subprocess (full multi-GPU + MTP)
+    Unified LLM node with 4 outputs:
+      - generated_text : clean text (think/video tags stripped)
+      - thinking_text  : extracted reasoning
+      - video_script   : extracted video generation prompt
+      - status         : ok / error
 
-    MTP requires:
-      - llama.cpp built from source with CUDA (pre-built wheels lack MTP)
-      - A model with MTP heads (Qwen 3.5/3.6 MTP, Gemma 4 MTP, DeepSeek-V3 MTP)
-      - The --spec-type draft-mtp and --spec-draft-n-max flags
+    Backends: raw_transformers, gguf, gguf_mtp
+    Live websocket streaming via stream_websocket flag.
     """
 
     @classmethod
@@ -271,31 +297,27 @@ class UnifiedLLMNode:
                 "n_ubatch": ("INT", {"default": 512, "min": 1, "max": 32768}),
                 "flash_attn": ("BOOLEAN", {"default": True}),
 
-                # --- Multi-GPU controls ---
+                # Multi-GPU
                 "raw_gpu_strategy": (["auto_balanced", "single_gpu", "manual_split"], {"default": "auto_balanced"}),
                 "raw_single_gpu_id": ("INT", {"default": 0, "min": 0, "max": 15}),
-                "raw_manual_max_memory_gb": ("STRING", {
-                    "default": "0:14,1:14",
-                    "multiline": False,
-                }),
+                "raw_manual_max_memory_gb": ("STRING", {"default": "0:14,1:14", "multiline": False}),
                 "gguf_split_mode": (["layer", "row", "single_gpu_only"], {"default": "layer"}),
-                "gguf_tensor_split": ("STRING", {
-                    "default": "",
-                    "multiline": False,
-                }),
+                "gguf_tensor_split": ("STRING", {"default": "", "multiline": False}),
                 "gguf_main_gpu": ("INT", {"default": 0, "min": 0, "max": 15}),
 
-                # --- MTP controls (gguf_mtp only) ---
+                # MTP (gguf_mtp only)
                 "mtp_enabled": ("BOOLEAN", {"default": True}),
                 "mtp_draft_tokens": ("INT", {"default": 2, "min": 1, "max": 8}),
                 "mtp_draft_min_p": ("FLOAT", {"default": 0.75, "min": 0.0, "max": 1.0, "step": 0.01}),
 
-                # --- Server path (gguf_mtp only) ---
+                # Server path (gguf_mtp only)
                 "llama_server_path": ("STRING", {"default": "llama-server"}),
 
+                # Output behavior
                 "thinking": ("BOOLEAN", {"default": True}),
                 "strip_think_tags_from_output": ("BOOLEAN", {"default": False}),
                 "use_chat_template_raw": ("BOOLEAN", {"default": True}),
+                "stream_websocket": ("BOOLEAN", {"default": False}),
                 "unload_after_generation": ("BOOLEAN", {"default": False}),
 
                 # File saving
@@ -309,8 +331,8 @@ class UnifiedLLMNode:
             }
         }
 
-    RETURN_TYPES = ("STRING", "STRING")
-    RETURN_NAMES = ("generated_text", "status")
+    RETURN_TYPES = ("STRING", "STRING", "STRING", "STRING")
+    RETURN_NAMES = ("generated_text", "thinking_text", "video_script", "status")
     FUNCTION = "generate_unified_text"
     CATEGORY = "LLM"
 
@@ -322,10 +344,8 @@ class UnifiedLLMNode:
             print("[LLM] Freeing raw_transformers model from VRAM...")
             del _CACHE["raw_model"]
             del _CACHE["raw_tokenizer"]
-            _CACHE["raw_model"] = None
-            _CACHE["raw_tokenizer"] = None
-            _CACHE["raw_path"] = None
-            _CACHE["raw_gpu_signature"] = None
+            for k in ["raw_model", "raw_tokenizer", "raw_path", "raw_gpu_signature"]:
+                _CACHE[k] = None
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -334,11 +354,8 @@ class UnifiedLLMNode:
         if _CACHE["gguf_model"] is not None:
             print("[LLM] Freeing gguf model from VRAM...")
             del _CACHE["gguf_model"]
-            _CACHE["gguf_model"] = None
-            _CACHE["gguf_path"] = None
-            _CACHE["gguf_ctx"] = None
-            _CACHE["gguf_ngl"] = None
-            _CACHE["gguf_gpu_signature"] = None
+            for k in ["gguf_model", "gguf_path", "gguf_ctx", "gguf_ngl", "gguf_gpu_signature"]:
+                _CACHE[k] = None
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -348,17 +365,14 @@ class UnifiedLLMNode:
 
     def clear_alternate_backend(self, active_backend):
         if active_backend == "gguf":
-            self._free_raw()
-            self._free_server()
+            self._free_raw(); self._free_server()
         elif active_backend == "raw_transformers":
-            self._free_gguf()
-            self._free_server()
+            self._free_gguf(); self._free_server()
         elif active_backend == "gguf_mtp":
-            self._free_raw()
-            self._free_gguf()
+            self._free_raw(); self._free_gguf()
 
     # ------------------------------------------------------------------
-    # Multimodal context summarization
+    # Multimodal context
     # ------------------------------------------------------------------
     def _summarize_tensor(self, name, tensor):
         try:
@@ -379,6 +393,36 @@ class UnifiedLLMNode:
         return ("\n".join(parts) + "\n\n") if parts else ""
 
     # ------------------------------------------------------------------
+    # Text extraction helpers
+    # ------------------------------------------------------------------
+    def _extract_thinking(self, text):
+        """Extract content from think tags."""
+        matches = THINK_TAG_RE.findall(text)
+        if not matches:
+            return ""
+        # Clean up the tags from the matched content
+        cleaned = []
+        for m in matches:
+            # Remove opening and closing tags
+            m = re.sub(r"^(?:<think.*?>|\\think|\s\\think)\s*", "", m, flags=re.IGNORECASE)
+            m = re.sub(r"(?:</think\s*>|\\end|\s\\end)\s*$", "", m, flags=re.IGNORECASE)
+            cleaned.append(m.strip())
+        return "\n\n".join(cleaned)
+
+    def _extract_video(self, text):
+        """Extract content from <video> tags."""
+        matches = VIDEO_TAG_RE.findall(text)
+        if not matches:
+            return ""
+        return "\n\n".join(m.strip() for m in matches)
+
+    def _clean_text(self, text):
+        """Remove think and video tags from main output."""
+        text = VIDEO_TAG_RE.sub("", text)
+        text = THINK_TAG_RE.sub("", text)
+        return text.strip()
+
+    # ------------------------------------------------------------------
     # Main entry point
     # ------------------------------------------------------------------
     def generate_unified_text(self, backend, raw_model, gguf_model, custom_instruction_template, prompt,
@@ -389,9 +433,12 @@ class UnifiedLLMNode:
                                mtp_enabled, mtp_draft_tokens, mtp_draft_min_p,
                                llama_server_path,
                                thinking, strip_think_tags_from_output,
-                               use_chat_template_raw, unload_after_generation,
+                               use_chat_template_raw, stream_websocket, unload_after_generation,
                                save_to_file, user_specified_save_folder,
                                image=None, video=None, audio=None):
+
+        # Get node ID for websocket streaming
+        node_id = getattr(self, "id", None)
 
         with _LOCK:
             try:
@@ -400,62 +447,69 @@ class UnifiedLLMNode:
 
                 instruction = custom_instruction_template
                 if thinking:
-                    instruction += "\nThink step-by-step. Put your reasoning inside <think and </think tags."
+                    instruction += ("\nThink step-by-step. Put your reasoning inside <think> and </think> tags. "
+                                    "If you generate a video description, wrap it inside <video> and </video> tags.")
 
                 self.clear_alternate_backend(backend)
 
                 if backend == "raw_transformers":
-                    generated_text, status = self._run_raw(
+                    raw_text, status = self._run_raw(
                         raw_model, instruction, full_prompt, max_length, temperature, top_k, top_p,
                         min_p, repetition_penalty, seed, use_chat_template_raw,
-                        raw_gpu_strategy, raw_single_gpu_id, raw_manual_max_memory_gb
+                        raw_gpu_strategy, raw_single_gpu_id, raw_manual_max_memory_gb,
+                        stream_websocket, node_id
                     )
                 elif backend == "gguf":
-                    generated_text, status = self._run_gguf(
+                    raw_text, status = self._run_gguf(
                         gguf_model, instruction, full_prompt, max_length, temperature, top_k, top_p,
                         min_p, repetition_penalty, seed, gpu_layers_gguf, gguf_context_length,
                         n_batch, n_ubatch, flash_attn,
-                        gguf_split_mode, gguf_tensor_split, gguf_main_gpu
+                        gguf_split_mode, gguf_tensor_split, gguf_main_gpu,
+                        stream_websocket, node_id
                     )
                 elif backend == "gguf_mtp":
-                    generated_text, status = self._run_gguf_mtp(
+                    raw_text, status = self._run_gguf_mtp(
                         gguf_model, instruction, full_prompt, max_length, temperature, top_k, top_p,
                         min_p, repetition_penalty, seed, gpu_layers_gguf, gguf_context_length,
                         n_batch, n_ubatch, flash_attn,
                         gguf_split_mode, gguf_tensor_split, gguf_main_gpu,
                         mtp_enabled, mtp_draft_tokens, mtp_draft_min_p,
-                        llama_server_path
+                        llama_server_path, stream_websocket, node_id
                     )
                 else:
-                    return (f"Error: unknown backend '{backend}'", "error")
+                    return ("", "", "", f"Error: unknown backend '{backend}'")
 
-                if generated_text.startswith("Error:"):
-                    return (generated_text, "error")
+                if raw_text.startswith("Error:"):
+                    return ("", "", "", raw_text)
 
-                if strip_think_tags_from_output:
-                    generated_text = THINK_TAG_RE.sub("", generated_text).strip()
+                # Extract components
+                thinking_text = self._extract_thinking(raw_text)
+                video_script = self._extract_video(raw_text)
+                generated_text = self._clean_text(raw_text)
+
+                # Legacy option: if user explicitly wants think tags stripped from main output
+                if strip_think_tags_from_output and not generated_text:
+                    generated_text = THINK_TAG_RE.sub("", raw_text).strip()
 
                 if save_to_file and user_specified_save_folder.strip():
-                    self._save_output(user_specified_save_folder, prompt, generated_text)
+                    self._save_output(user_specified_save_folder, prompt, generated_text, thinking_text, video_script)
 
                 if unload_after_generation:
                     self._free_raw()
                     self._free_gguf()
                     self._free_server()
 
-                return (generated_text, status)
+                return (generated_text, thinking_text, video_script, status)
 
             except Exception as e:
                 err = f"Error: {type(e).__name__}: {e}"
                 print(f"[LLM] Exception during generation:\n{traceback.format_exc()}")
-                return (err, "error")
+                return ("", "", "", err)
 
     # ------------------------------------------------------------------
-    # Backend: raw_transformers
+    # raw_transformers backend
     # ------------------------------------------------------------------
     def _parse_max_memory(self, spec_str, n_gpus):
-        """Parse 'gpu_id:GB,gpu_id:GB,...' into a max_memory dict.
-        e.g. '0:14,1:14' -> {0: '14GiB', 1: '14GiB', 'cpu': '48GiB'}"""
         max_memory = {}
         if not spec_str or not spec_str.strip():
             return max_memory
@@ -476,22 +530,23 @@ class UnifiedLLMNode:
 
     def _build_raw_device_map_kwargs(self, strategy, single_gpu_id, manual_mem_spec):
         n_gpus = _gpu_count()
+        common = {
+            "low_cpu_mem_usage": True,
+            "offload_folder": os.path.join(raw_models_dir, "offload")
+        }
 
         if n_gpus == 0:
             print("[LLM] No CUDA GPUs detected - raw_transformers will run on CPU.")
-            return {"device_map": "cpu", "low_cpu_mem_usage": True}, "cpu"
-
-        common = {"low_cpu_mem_usage": True, "offload_folder": os.path.join(raw_models_dir, "offload")}
+            return {**common, "device_map": "cpu"}, "cpu"
 
         if strategy == "single_gpu":
             if single_gpu_id >= n_gpus:
-                print(f"[LLM] Warning: requested cuda:{single_gpu_id} but only {n_gpus} GPU(s) visible; using cuda:0.")
                 single_gpu_id = 0
             return {**common, "device_map": {"": f"cuda:{single_gpu_id}"}}, f"single:{single_gpu_id}"
 
         if strategy == "manual_split":
             if not ACCELERATE_AVAILABLE:
-                print("[LLM] accelerate not installed; falling back to device_map='auto'. Run: pip install accelerate")
+                print("[LLM] accelerate not installed; falling back to device_map='auto'.")
                 return {**common, "device_map": "auto"}, "auto_fallback"
             max_memory = self._parse_max_memory(manual_mem_spec, n_gpus)
             if not max_memory or len(max_memory) <= 1:
@@ -499,15 +554,14 @@ class UnifiedLLMNode:
                 return {**common, "device_map": "auto"}, "auto_fallback"
             return {**common, "device_map": "auto", "max_memory": max_memory}, f"manual:{manual_mem_spec}"
 
-        # auto_balanced (default)
         if n_gpus > 1 and not ACCELERATE_AVAILABLE:
-            print("[LLM] Warning: multiple GPUs detected but 'accelerate' is not installed - "
-                  "model will load on a single device. Run: pip install accelerate")
+            print("[LLM] Warning: multiple GPUs but 'accelerate' not installed. Run: pip install accelerate")
         return {**common, "device_map": "auto"}, "auto_balanced"
 
     def _run_raw(self, raw_model, instruction, prompt, max_length, temperature, top_k, top_p,
                  min_p, repetition_penalty, seed, use_chat_template_raw,
-                 raw_gpu_strategy, raw_single_gpu_id, raw_manual_max_memory_gb):
+                 raw_gpu_strategy, raw_single_gpu_id, raw_manual_max_memory_gb,
+                 stream_websocket, node_id):
 
         if not TRANSFORMERS_AVAILABLE:
             return ("Error: transformers is not installed. Run: pip install transformers accelerate", "error")
@@ -531,14 +585,10 @@ class UnifiedLLMNode:
                 self._free_raw()
                 _CACHE["raw_tokenizer"] = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
                 _CACHE["raw_model"] = AutoModelForCausalLM.from_pretrained(
-                    model_path,
-                    torch_dtype="auto",
-                    trust_remote_code=True,
-                    **device_kwargs
+                    model_path, torch_dtype="auto", trust_remote_code=True, **device_kwargs
                 )
                 _CACHE["raw_path"] = model_path
                 _CACHE["raw_gpu_signature"] = gpu_signature
-
                 if hasattr(_CACHE["raw_model"], "hf_device_map"):
                     print(f"[LLM] Device map: {_CACHE['raw_model'].hf_device_map}")
             except Exception as e:
@@ -587,13 +637,15 @@ class UnifiedLLMNode:
         for chunk in streamer:
             generated_text += chunk
             pbar.update(1)
+            if stream_websocket and node_id:
+                _send_stream_chunk(node_id, chunk, "raw_transformers")
         pbar.close()
         thread.join()
 
-        return (generated_text.strip(), "ok")
+        return (generated_text, "ok")
 
     # ------------------------------------------------------------------
-    # Backend: gguf (llama-cpp-python) — basic, no MTP
+    # gguf backend (llama-cpp-python)
     # ------------------------------------------------------------------
     def _parse_tensor_split(self, spec_str, n_gpus):
         spec_str = (spec_str or "").strip()
@@ -611,7 +663,8 @@ class UnifiedLLMNode:
     def _run_gguf(self, gguf_model, instruction, prompt, max_length, temperature, top_k, top_p,
                   min_p, repetition_penalty, seed, gpu_layers_gguf, gguf_context_length,
                   n_batch, n_ubatch, flash_attn,
-                  gguf_split_mode, gguf_tensor_split, gguf_main_gpu):
+                  gguf_split_mode, gguf_tensor_split, gguf_main_gpu,
+                  stream_websocket, node_id):
 
         if not LLAMA_CPP_AVAILABLE:
             return ("Error: llama-cpp-python is not installed. Run: pip install llama-cpp-python", "error")
@@ -625,11 +678,9 @@ class UnifiedLLMNode:
         n_gpus = _gpu_count()
         if gpu_layers_gguf != 0 and n_gpus > 0 and not _llama_cpp_has_cuda():
             print("[LLM] Warning: llama-cpp-python does not appear to be built with CUDA/GPU support. "
-                  "GPU layers will silently run on CPU. Reinstall with: "
-                  "CMAKE_ARGS=\"-DGGML_CUDA=on\" pip install llama-cpp-python --force-reinstall --no-cache-dir")
+                  "GPU layers will silently run on CPU.")
 
         tensor_split = self._parse_tensor_split(gguf_tensor_split, n_gpus)
-
         split_mode_map = {"single_gpu_only": 0, "layer": 1, "row": 2}
         split_mode_val = split_mode_map.get(gguf_split_mode, 1)
 
@@ -703,19 +754,21 @@ class UnifiedLLMNode:
             piece = chunk["choices"][0]["text"]
             generated_text += piece
             pbar.update(1)
+            if stream_websocket and node_id:
+                _send_stream_chunk(node_id, piece, "gguf")
         pbar.close()
 
-        return (generated_text.strip(), "ok")
+        return (generated_text, "ok")
 
     # ------------------------------------------------------------------
-    # Backend: gguf_mtp (llama-server subprocess)
+    # gguf_mtp backend (llama-server subprocess)
     # ------------------------------------------------------------------
     def _run_gguf_mtp(self, gguf_model, instruction, prompt, max_length, temperature, top_k, top_p,
                       min_p, repetition_penalty, seed, gpu_layers_gguf, gguf_context_length,
                       n_batch, n_ubatch, flash_attn,
                       gguf_split_mode, gguf_tensor_split, gguf_main_gpu,
                       mtp_enabled, mtp_draft_tokens, mtp_draft_min_p,
-                      llama_server_path):
+                      llama_server_path, stream_websocket, node_id):
 
         if gguf_model in (None, "none_found.gguf"):
             return (f"Error: no GGUF model found in {gguf_models_dir}", "error")
@@ -724,28 +777,24 @@ class UnifiedLLMNode:
         if not os.path.isfile(model_path):
             return (f"Error: GGUF file not found: {model_path}", "error")
 
-        # Verify llama-server exists
         server_exe = llama_server_path.strip() or "llama-server"
         if not shutil.which(server_exe):
             return (
                 f"Error: '{server_exe}' not found in PATH. "
-                f"Build llama.cpp from source with CUDA and add build/bin to PATH, "
-                f"or set llama_server_path to the full path.",
+                f"Download pre-built binaries from https://github.com/ggml-org/llama.cpp/releases "
+                f"or https://github.com/ai-dock/llama.cpp-cuda/releases and add to PATH.",
                 "error"
             )
 
-        # Build server args
         args = [
             "-c", str(gguf_context_length),
             "-ngl", str(gpu_layers_gguf),
             "-b", str(n_batch),
             "-ub", str(n_ubatch),
         ]
-
         if flash_attn:
             args.extend(["-fa", "on"])
 
-        # Multi-GPU args
         n_gpus = _gpu_count()
         if n_gpus > 1 and gguf_split_mode != "single_gpu_only":
             split_mode_val = {"layer": 1, "row": 2}.get(gguf_split_mode, 1)
@@ -756,7 +805,6 @@ class UnifiedLLMNode:
         elif n_gpus > 0 and gguf_split_mode == "single_gpu_only":
             args.extend(["--split-mode", "0"])
 
-        # MTP args
         if mtp_enabled:
             args.extend([
                 "--spec-type", "draft-mtp",
@@ -782,7 +830,7 @@ class UnifiedLLMNode:
                 "repeat_penalty": repetition_penalty,
                 "seed": seed,
             }
-            generated_text = _LlamaServerManager.generate(port, formatted_prompt, gen_kwargs)
+            generated_text = _LlamaServerManager.generate(port, formatted_prompt, gen_kwargs, node_id=node_id)
             status = "ok"
         except Exception as e:
             return (f"Error: llama-server generation failed: {e}", "error")
@@ -792,13 +840,16 @@ class UnifiedLLMNode:
     # ------------------------------------------------------------------
     # File saving
     # ------------------------------------------------------------------
-    def _save_output(self, folder, prompt, generated_text):
+    def _save_output(self, folder, prompt, generated_text, thinking_text, video_script):
         try:
             os.makedirs(folder, exist_ok=True)
             file_name = f"LLM_output_{int(time.time())}.txt"
             save_path = os.path.join(folder, file_name)
             with open(save_path, "w", encoding="utf-8") as f:
-                f.write(f"--- Prompt ---\n{prompt}\n\n--- Generated Text ---\n{generated_text}\n")
+                f.write(f"--- Prompt ---\n{prompt}\n\n")
+                f.write(f"--- Generated Text ---\n{generated_text}\n\n")
+                f.write(f"--- Thinking ---\n{thinking_text}\n\n")
+                f.write(f"--- Video Script ---\n{video_script}\n")
             print(f"[LLM] Output saved to: {save_path}")
         except Exception as e:
             print(f"[LLM] Error saving output to '{folder}': {e}")
@@ -812,5 +863,5 @@ NODE_CLASS_MAPPINGS = {
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "UnifiedLLMNode": "Unified LLM (Raw & GGUF + MTP)"
+    "UnifiedLLMNode": "Unified LLM (Raw & GGUF + MTP + 4-Out)"
 }
